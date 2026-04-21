@@ -5,6 +5,7 @@ import {
   appendHistory, getStreakData, saveStreakData, updateStreakOnComplete,
 } from '../utils/storage';
 import { scheduleAlarm, fireAlarm } from '../utils/notifications';
+import { upsertFast } from '../utils/supabase';
 
 interface TimerState {
   isFasting: boolean;
@@ -15,7 +16,7 @@ interface TimerState {
   isComplete: boolean;
 }
 
-export function useFastTimer() {
+export function useFastTimer(userId: string | null) {
   const [state, setState] = useState<TimerState>(() => {
     const session = getActiveFast();
     const streak = getStreakData();
@@ -36,6 +37,18 @@ export function useFastTimer() {
     if (alarmRef.current) clearTimeout(alarmRef.current);
   }, []);
 
+  const syncToSupabase = useCallback((session: FastSession, uid: string | null) => {
+    if (!uid) return;
+    upsertFast({
+      id: session.id,
+      user_id: uid,
+      start_time: session.startTime,
+      end_time: session.endTime ?? null,
+      target_hours: session.targetHours,
+      completed: session.completed,
+    });
+  }, []);
+
   const handleComplete = useCallback((session: FastSession, hours: Protocol) => {
     clearTimers();
     const completed: FastSession = { ...session, endTime: Date.now(), completed: true };
@@ -44,13 +57,12 @@ export function useFastTimer() {
     const newStreak = updateStreakOnComplete(getStreakData());
     saveStreakData(newStreak);
     fireAlarm(hours);
+    syncToSupabase(completed, userId);
     setState(s => ({ ...s, isFasting: false, remainingSeconds: 0, isComplete: true, session: null, streak: newStreak }));
-  }, [clearTimers]);
+  }, [clearTimers, syncToSupabase, userId]);
 
-  // Tick every second
   useEffect(() => {
     if (!state.isFasting || state.isComplete) return;
-
     intervalRef.current = setInterval(() => {
       setState(prev => {
         if (!prev.session) return prev;
@@ -63,7 +75,6 @@ export function useFastTimer() {
         return { ...prev, remainingSeconds: remaining };
       });
     }, 1000);
-
     return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
   }, [state.isFasting, state.isComplete, handleComplete]);
 
@@ -77,19 +88,10 @@ export function useFastTimer() {
     };
     const totalSeconds = protocol * 3600;
     saveActiveFast(session);
-
-    const remaining = Math.max(0, totalSeconds - Math.floor((Date.now() - session.startTime) / 1000));
-    alarmRef.current = scheduleAlarm(remaining * 1000, protocol);
-
-    setState(s => ({
-      ...s,
-      isFasting: true,
-      remainingSeconds: totalSeconds,
-      totalSeconds,
-      session,
-      isComplete: false,
-    }));
-  }, [clearTimers]);
+    syncToSupabase(session, userId);
+    alarmRef.current = scheduleAlarm(totalSeconds * 1000, protocol);
+    setState(s => ({ ...s, isFasting: true, remainingSeconds: totalSeconds, totalSeconds, session, isComplete: false }));
+  }, [clearTimers, syncToSupabase, userId]);
 
   const stopFast = useCallback(() => {
     clearTimers();
@@ -98,14 +100,19 @@ export function useFastTimer() {
         const stopped: FastSession = { ...prev.session, endTime: Date.now(), completed: false };
         clearActiveFast();
         appendHistory(stopped);
+        syncToSupabase(stopped, userId);
       }
       return { ...prev, isFasting: false, session: null, isComplete: false };
     });
-  }, [clearTimers]);
+  }, [clearTimers, syncToSupabase, userId]);
 
   const dismissComplete = useCallback(() => {
     setState(s => ({ ...s, isComplete: false }));
   }, []);
 
-  return { ...state, startFast, stopFast, dismissComplete };
+  const refreshStreak = useCallback(() => {
+    setState(s => ({ ...s, streak: getStreakData() }));
+  }, []);
+
+  return { ...state, startFast, stopFast, dismissComplete, refreshStreak };
 }
